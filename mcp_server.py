@@ -24,13 +24,27 @@ Key MCP concepts:
 WHAT THIS SERVER PROVIDES
 -------------------------
 1. CLASSIFICATION TOOLS - Categorize customer queries
+   - classify_query: Determine which support category a query belongs to
+   - get_query_template: Get the prompt template for a category
+   - list_categories: List all available support categories
 
 2. KNOWLEDGE TOOLS - Search the vector database
+   - search_knowledge: Search for relevant documents
+   - get_knowledge_for_query: Get concatenated knowledge for RAG
 
 3. CUSTOMER TOOLS - Manage customer data
+   - lookup_customer: Find customer info by email
+   - create_support_ticket: Create a new support ticket
+   - get_tickets: Retrieve tickets with optional filters
+
 4. STATISTICS TOOLS
+   - get_server_stats: Get server health and metrics
 
 5. MCP RESOURCES - Read-only data access
+   - config://llm: Current LLM model configuration
+   - config://database: Database statistics
+   - config://categories: Support category definitions
+   - data://tickets: Current support tickets
 
 ARCHITECTURE
 ------------
@@ -141,6 +155,9 @@ logger = logging.getLogger("omnitech-support-mcp")
 # File Paths
 # Using Path objects (not strings) for cross-platform compatibility
 # ─────────────────────────────────────────────────────────────────────────────
+KNOWLEDGE_BASE_DIR = Path("knowledge_base_pdfs")  # Directory containing PDF docs
+CUSTOMER_DB_PATH = Path("customers.db")           # SQLite database file
+SEED_DATA_PATH = Path("seed_data.json")           # Initial data for empty database
 
 # ─────────────────────────────────────────────────────────────────────────────
 # LLM Configuration
@@ -149,6 +166,9 @@ logger = logging.getLogger("omnitech-support-mcp")
 # environment variable: export HF_MODEL="your-model-name"
 # ─────────────────────────────────────────────────────────────────────────────
 LLM_CONFIG = {
+    "model_name": os.environ.get("HF_MODEL", "meta-llama/Llama-3.1-8B-Instruct"),
+    "provider": "huggingface",
+    "inference_endpoint": "https://api-inference.huggingface.co"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -169,7 +189,13 @@ DOCUMENT_CATEGORIES = {
 # ║                                                                          ║
 # ║ Purpose: Define support categories, prompt templates, and keywords       ║
 # ║                                                                          ║
-# ║ Each category contains:                                                  ║               ║
+# ║ Each category contains:                                                  ║
+# ║   - description: Human-readable description of the category              ║
+# ║   - prompt_template: Template for LLM prompts (with {knowledge} and      ║
+# ║     {query} placeholders that get filled in by the RAG agent)            ║
+# ║   - example_queries: Sample questions for this category                  ║
+# ║   - keywords: Words/phrases that indicate this category (used by         ║
+# ║     the classify_query tool to match incoming queries)                   ║
 # ║                                                                          ║
 # ║ HOW CLASSIFICATION WORKS:                                                ║
 # ║   1. User asks: "How do I reset my password?"                            ║
@@ -178,7 +204,10 @@ DOCUMENT_CATEGORIES = {
 # ║   4. Returns: {"suggested_query": "account_security", "confidence": 1.0} ║
 # ║   5. RAG agent uses the account_security prompt_template                 ║
 # ║                                                                          ║
-# ║ TO ADD A NEW CATEGORY:                                                   ║                  ║
+# ║ TO ADD A NEW CATEGORY:                                                   ║
+# ║   1. Add a new entry to CANONICAL_QUERIES below                          ║
+# ║   2. Add corresponding PDF to DOCUMENT_CATEGORIES above                  ║
+# ║   3. Place the PDF in knowledge_base_pdfs/ directory                     ║
 # ╚══════════════════════════════════════════════════════════════════════════╝
 
 CANONICAL_QUERIES = {
@@ -362,6 +391,14 @@ class OmniTechSupportServer:
     # ─────────────────────────────────────────────────────────────────────────
     # SQLite Database Setup Methods
     #
+    # These methods handle creating and managing the SQLite database that
+    # stores customer information, orders, and support tickets.
+    #
+    # Database Schema:
+    #   customers: email (PK), name, tier, support_tickets, created_at
+    #   orders: id (PK), customer_email (FK), order_date, product, status
+    #   tickets: id (PK), customer_email (FK), issue_type, description,
+    #            priority, status, created_at, assigned_agent
     # ─────────────────────────────────────────────────────────────────────────
 
     def _setup_database(self):
@@ -504,7 +541,16 @@ class OmniTechSupportServer:
     # for semantic search (the "R" in RAG - Retrieval Augmented Generation).
     #
     # HOW RAG RETRIEVAL WORKS:
+    #   1. PDFs are loaded and text is extracted using pypdf
+    #   2. Text is stored in ChromaDB with category metadata
+    #   3. ChromaDB automatically creates embeddings for each document
+    #   4. When a query comes in, ChromaDB finds similar documents using
+    #      cosine similarity between query embedding and document embeddings
+    #   5. Retrieved documents are used as context for the LLM response
     #
+    # ChromaDB uses a default embedding model (all-MiniLM-L6-v2) which is
+    # downloaded automatically on first run. For production, consider using
+    # a more powerful embedding model.
     # ─────────────────────────────────────────────────────────────────────────
 
     def _load_pdf_documents(self) -> List[Dict]:
@@ -585,6 +631,10 @@ class OmniTechSupportServer:
     # is the first step in the RAG pipeline - determining what type of support
     # request the user is making so we can retrieve the right documents.
     #
+    # TOOLS:
+    #   classify_query     - Classify a query into a support category
+    #   get_query_template - Get the prompt template for a category
+    #   list_categories    - List all available support categories
     # ─────────────────────────────────────────────────────────────────────────
 
     async def _handle_classify_query(self, arguments: Dict[str, Any]) -> List[TextContent]:
@@ -593,6 +643,7 @@ class OmniTechSupportServer:
         user_lower = user_query.lower()
         scores = {}
 
+        # Score based on keyword matching (primary signal)
         for query_name, config in CANONICAL_QUERIES.items():
             score = 0
             keywords = config.get("keywords", [])
@@ -604,6 +655,7 @@ class OmniTechSupportServer:
 
             scores[query_name] = score
 
+        # Also check example queries (secondary signal, weighted lower)
         for query_name, config in CANONICAL_QUERIES.items():
             for example in config["example_queries"]:
                 # Only count content words, not common words like "how", "do", "i", "my"
@@ -616,6 +668,7 @@ class OmniTechSupportServer:
                     # Add to score instead of replacing (weighted at 0.5)
                     scores[query_name] = scores.get(query_name, 0) + (similarity * 0.5)
 
+        # Find best match
         if not scores or max(scores.values()) == 0:
             result = {
                 "suggested_query": "general_support",
@@ -678,6 +731,18 @@ class OmniTechSupportServer:
     # ─────────────────────────────────────────────────────────────────────────
     # Knowledge Tool Handlers
     #
+    # These handlers implement the RAG retrieval tools. They search the
+    # ChromaDB vector store to find relevant documents for a query.
+    #
+    # TOOLS:
+    #   search_knowledge        - Search for relevant documents with metadata
+    #   get_knowledge_for_query - Get concatenated text for LLM context
+    #
+    # The difference between these tools:
+    #   - search_knowledge returns detailed results with similarity scores
+    #     (useful for debugging and the Knowledge Search tab)
+    #   - get_knowledge_for_query returns just the text content concatenated
+    #     (optimized for use as LLM context in the RAG pipeline)
     # ─────────────────────────────────────────────────────────────────────────
 
     async def _handle_search_knowledge(self, arguments: Dict[str, Any]) -> List[TextContent]:
@@ -707,7 +772,7 @@ class OmniTechSupportServer:
                     "category": meta.get("category", "unknown"),
                     "source": meta.get("source", "Unknown"),
                     "distance": dist,
-                    "similarity": round(1 - dist, 3) if dist < 1 else 0
+                    "similarity": round(1 / (1 + dist), 3)
                 })
 
         result = {
@@ -755,6 +820,12 @@ class OmniTechSupportServer:
     # ─────────────────────────────────────────────────────────────────────────
     # Customer Tool Handlers
     #
+    # These handlers implement customer-related tools for looking up customer
+    # information and creating support tickets in the SQLite database.
+    #
+    # TOOLS:
+    #   lookup_customer       - Look up customer info and order history by email
+    #   create_support_ticket - Create a new support ticket in the database
     #
     # The lookup_customer tool is essential for personalized responses. When
     # a customer asks about their order, we can look up their actual orders
@@ -819,6 +890,11 @@ class OmniTechSupportServer:
         conn = self._get_db_connection()
         cursor = conn.cursor()
 
+        # Insert ticket into database
+        cursor.execute("""
+            INSERT INTO tickets (id, customer_email, issue_type, description, priority, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'Open', ?)
+        """, (ticket_id, customer_email, issue_type, description, priority, created_at))
 
         # Update customer's ticket count if they exist
         cursor.execute(
@@ -946,6 +1022,11 @@ class OmniTechSupportServer:
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
     # ─────────────────────────────────────────────────────────────────────────
+    # Request Logging
+    #
+    # Logs all tool calls for debugging and analytics. The request log is
+    # returned by get_server_stats and displayed in the MCP Monitor tab.
+    # Keeps only the last 50 entries to avoid memory issues.
     # ─────────────────────────────────────────────────────────────────────────
 
     def _log_request(self, tool_name: str, args: Dict[str, Any], result: Any):
@@ -966,14 +1047,27 @@ class OmniTechSupportServer:
     # ─────────────────────────────────────────────────────────────────────────
     # Tool Registration
     #
+    # This section registers all MCP tools with the server. The MCP protocol
+    # requires tools to be registered with:
+    #   1. A name (e.g., "classify_query")
+    #   2. A description (shown to the LLM for tool selection)
+    #   3. An input schema (JSON Schema defining the parameters)
     #
     # HOW MCP TOOL REGISTRATION WORKS:
+    #   1. @self.server.list_tools() - Called when client requests tool list
+    #   2. @self.server.call_tool()  - Called when client invokes a tool
+    #
+    # The LLM uses the tool descriptions and schemas to decide which tool
+    # to call and with what arguments. Good descriptions are essential!
     # ─────────────────────────────────────────────────────────────────────────
 
     def _setup_tools(self):
         """
         Register all MCP tools with the server.
 
+        This method sets up two decorators:
+        - @list_tools: Returns the list of available tools and their schemas
+        - @call_tool: Routes tool calls to the appropriate handler method
 
         Tools are the primary way the RAG agent interacts with the server.
         """
@@ -981,6 +1075,7 @@ class OmniTechSupportServer:
         @self.server.list_tools()
         async def list_tools() -> List[Tool]:
             tools = [
+                # Classification tools
                 Tool(
                     name="classify_query",
                     description="Classify a customer query into a support category",
@@ -1009,6 +1104,7 @@ class OmniTechSupportServer:
                     inputSchema={"type": "object", "properties": {}}
                 ),
 
+                # Knowledge tools
                 Tool(
                     name="search_knowledge",
                     description="Search the knowledge base",
@@ -1036,6 +1132,7 @@ class OmniTechSupportServer:
                     }
                 ),
 
+                # Customer tools
                 Tool(
                     name="lookup_customer",
                     description="Look up customer information by email address",
@@ -1074,6 +1171,7 @@ class OmniTechSupportServer:
                     }
                 ),
 
+                # Statistics tool
                 Tool(
                     name="get_server_stats",
                     description="Get MCP server statistics and recent activity",
@@ -1115,8 +1213,15 @@ class OmniTechSupportServer:
     # ─────────────────────────────────────────────────────────────────────────
     # Resource Registration
     #
+    # MCP Resources are read-only data that clients can access. Unlike tools
+    # (which perform actions), resources just expose data. Resources are
+    # identified by URIs like "config://llm" or "data://tickets".
     #
     # RESOURCES IN THIS SERVER:
+    #   config://llm        - LLM model configuration
+    #   config://database   - Database statistics
+    #   config://categories - Support category definitions
+    #   data://tickets      - Current support tickets
     #
     # The RAG agent uses the config://llm resource to discover which
     # LLM model to use for generating responses.
@@ -1126,6 +1231,9 @@ class OmniTechSupportServer:
         """
         Register MCP resources for configuration and database info.
 
+        Resources provide read-only access to server data and configuration.
+        They're useful for exposing information that clients need but that
+        doesn't require an action (unlike tools).
         """
 
         @self.server.list_resources()
@@ -1162,9 +1270,23 @@ class OmniTechSupportServer:
         async def read_resource(uri: str) -> str:
             """Read a specific resource."""
             if uri == "config://llm":
+                return json.dumps({
+                    "model_name": LLM_CONFIG["model_name"],
+                    "provider": LLM_CONFIG["provider"],
+                    "inference_endpoint": LLM_CONFIG["inference_endpoint"],
+                    "description": "HuggingFace Inference API with Llama model"
                 }, indent=2)
 
             elif uri == "config://database":
+                conn = self._get_db_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT COUNT(*) FROM customers")
+                customer_count = cursor.fetchone()[0]
+                cursor.execute("SELECT COUNT(*) FROM orders")
+                order_count = cursor.fetchone()[0]
+                cursor.execute("SELECT COUNT(*) FROM tickets")
+                ticket_count = cursor.fetchone()[0]
+                conn.close()
 
                 return json.dumps({
                     "type": "SQLite",
@@ -1190,6 +1312,15 @@ class OmniTechSupportServer:
                 }, indent=2)
 
             elif uri == "data://tickets":
+                conn = self._get_db_connection()
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT id, customer_email, issue_type, description, priority, status, created_at, assigned_agent
+                    FROM tickets ORDER BY created_at DESC LIMIT 50
+                """)
+                rows = cursor.fetchall()
+                conn.close()
 
                 tickets = [
                     {
@@ -1220,7 +1351,12 @@ class OmniTechSupportServer:
 # ║                                                                          ║
 # ║ Purpose: Start the MCP server and handle the stdio communication         ║
 # ║                                                                          ║
-# ║ HOW MCP COMMUNICATION WORKS:                                             ║     ║
+# ║ HOW MCP COMMUNICATION WORKS:                                             ║
+# ║   1. Server is started as a subprocess by rag_agent.py                   ║
+# ║   2. Communication happens via stdin/stdout using JSON-RPC protocol      ║
+# ║   3. All print statements must go to stderr (stdout is for protocol)     ║
+# ║   4. stdio_server() provides read/write streams for the protocol         ║
+# ║   5. server.run() handles the message loop until client disconnects      ║
 # ║                                                                          ║
 # ║ IMPORTANT: Never print to stdout! It will corrupt the JSON-RPC protocol. ║
 # ║ Always use: print("message", file=sys.stderr) or logger.info()           ║
@@ -1230,6 +1366,10 @@ async def main():
     """
     Run the MCP server.
 
+    This is the main entry point that:
+    1. Creates the OmniTechSupportServer instance (loads database, knowledge base)
+    2. Opens stdio streams for JSON-RPC communication
+    3. Runs the server message loop until the client disconnects
     """
     server_instance = OmniTechSupportServer()
 
